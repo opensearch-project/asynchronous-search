@@ -23,4 +23,3 @@ This document contains a list of maintainers in this repo. See [opensearch-proje
 | Bharathwaj G    | [bharath-techie](https://github.com/bharath-techie)       | Amazon      |
 | Poojita Raj      | [Poojita-Raj](https://github.com/Poojita-Raj) | Amazon      |
 | Bukhtawar Khan   | [Bukhtawar](https://github.com/Bukhtawar)    | Amazon      |
-
