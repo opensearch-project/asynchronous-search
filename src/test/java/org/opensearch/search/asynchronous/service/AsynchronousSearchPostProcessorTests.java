@@ -64,6 +64,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -263,6 +264,8 @@ public class AsynchronousSearchPostProcessorTests extends OpenSearchTestCase {
             );
             ClusterService mockClusterService = ClusterServiceUtils.createClusterService(testThreadPool, discoveryNode, clusterSettings);
             FakeClient fakeClient = new FakeClient(testThreadPool);
+            // Keeps the context in PERSISTING until the state is asserted.
+            fakeClient.holdIndexResponse = true;
             AsynchronousSearchActiveStore asActiveStore = new AsynchronousSearchActiveStore(mockClusterService);
             AsynchronousSearchPersistenceService persistenceService = new AsynchronousSearchPersistenceService(
                 fakeClient,
@@ -304,6 +307,8 @@ public class AsynchronousSearchPostProcessorTests extends OpenSearchTestCase {
             assertNotNull(asResponse.getId());
             assertNull(asResponse.getError());
             assertEquals(AsynchronousSearchState.PERSISTING, asResponse.getState());
+            assertTrue(waitUntil(fakeClient::hasHeldIndexResponse));
+            fakeClient.releaseHeldIndexResponse();
             waitUntil(() -> context.getAsynchronousSearchState() == AsynchronousSearchState.CLOSED);
             assertEquals(AsynchronousSearchState.CLOSED, context.getAsynchronousSearchState());
             AsynchronousSearchAssertions.assertSearchResponses(mockSearchResponse, asResponse.getSearchResponse());
@@ -477,9 +482,20 @@ public class AsynchronousSearchPostProcessorTests extends OpenSearchTestCase {
     private static class FakeClient extends NoOpClient {
 
         int persistenceCount;
+        /** When set, the response to an index request is held until {@link #releaseHeldIndexResponse()} is called. */
+        volatile boolean holdIndexResponse;
+        private final AtomicReference<Runnable> heldIndexResponse = new AtomicReference<>();
 
         FakeClient(ThreadPool threadPool) {
             super(threadPool);
+        }
+
+        boolean hasHeldIndexResponse() {
+            return heldIndexResponse.get() != null;
+        }
+
+        void releaseHeldIndexResponse() {
+            heldIndexResponse.getAndSet(null).run();
         }
 
         @Override
@@ -490,6 +506,10 @@ public class AsynchronousSearchPostProcessorTests extends OpenSearchTestCase {
         ) {
             if (action instanceof IndexAction) {
                 persistenceCount++;
+                if (holdIndexResponse) {
+                    heldIndexResponse.set(() -> listener.onResponse(null));
+                    return;
+                }
             }
             listener.onResponse(null);
         }
