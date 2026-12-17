@@ -20,6 +20,8 @@ import org.opensearch.core.action.ActionResponse;
 import org.opensearch.action.ActionType;
 import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.LatchedActionListener;
+import org.opensearch.action.get.GetAction;
+import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexAction;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchRequest;
@@ -44,6 +46,7 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.get.GetResult;
+import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -654,7 +657,9 @@ public class AsynchronousSearchServiceUpdateContextTests extends OpenSearchTestC
                 )
             );
             latch.await();
-            assertEquals(mockClient.updateCount.intValue(), 1);
+            // the document is read, found missing, and nothing is written
+            assertEquals(1, mockClient.getCount.intValue());
+            assertEquals(0, mockClient.updateCount.intValue());
             mockClusterService.stop();
         } finally {
             ThreadPool.terminate(testThreadPool, 30, TimeUnit.SECONDS);
@@ -853,11 +858,13 @@ public class AsynchronousSearchServiceUpdateContextTests extends OpenSearchTestC
 
         Integer persistenceCount;
         Integer updateCount;
+        Integer getCount;
 
         MockClient(ThreadPool threadPool) {
             super(threadPool);
             persistenceCount = 0;
             updateCount = 0;
+            getCount = 0;
         }
 
         @Override
@@ -870,6 +877,32 @@ public class AsynchronousSearchServiceUpdateContextTests extends OpenSearchTestC
             if (action instanceof IndexAction) {
                 persistenceCount++;
                 listener.onResponse(null);
+            } else if (action instanceof GetAction) {
+                getCount++;
+                // the access-checked keep-alive update reads the document first; it is stored without a user, so any
+                // caller may update it
+                try {
+                    Map<String, Object> sourceMap = new HashMap<>();
+                    sourceMap.put(EXPIRATION_TIME_MILLIS, randomNonNegativeLong());
+                    sourceMap.put(START_TIME_MILLIS, randomNonNegativeLong());
+                    BytesReference source = BytesReference.bytes(MediaTypeRegistry.contentBuilder(XContentType.JSON).map(sourceMap));
+                    GetResult getResult = docNotFound
+                        ? new GetResult(
+                            ASYNC_SEARCH_RESPONSE_INDEX,
+                            "testId",
+                            SequenceNumbers.UNASSIGNED_SEQ_NO,
+                            0L,
+                            -1L,
+                            false,
+                            null,
+                            emptyMap(),
+                            null
+                        )
+                        : new GetResult(ASYNC_SEARCH_RESPONSE_INDEX, "testId", 1L, 1L, 1L, true, source, emptyMap(), null);
+                    listener.onResponse((Response) new GetResponse(getResult));
+                } catch (IOException e) {
+                    listener.onFailure(e);
+                }
             } else if (action instanceof UpdateAction) {
                 updateCount++;
                 ShardId shardId = new ShardId(new Index(ASYNC_SEARCH_RESPONSE_INDEX, UUID.randomUUID().toString()), 1);

@@ -28,6 +28,7 @@ import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.OpenSearchTimeoutException;
 import org.opensearch.ResourceNotFoundException;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.LatchedActionListener;
 import org.opensearch.action.index.IndexResponse;
@@ -38,6 +39,8 @@ import org.opensearch.common.UUIDs;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.painless.PainlessModulePlugin;
+import org.opensearch.plugins.Plugin;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.threadpool.TestThreadPool;
@@ -49,6 +52,7 @@ import org.junit.Assert;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -70,6 +74,17 @@ public class AsynchronousSearchPersistenceServiceIT extends AsynchronousSearchSi
 
     public void setThreadPool(ThreadPool threadPool) {
         this.threadPool = threadPool;
+    }
+
+    /**
+     * Runs without the Painless module, so the access-checked delete and keep-alive update (exercised with a user below)
+     * are shown to work on a cluster where Painless is not available.
+     */
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.getPlugins());
+        plugins.remove(PainlessModulePlugin.class);
+        return plugins;
     }
 
     public void testCreateAndGetAndDelete() throws IOException, InterruptedException {
@@ -620,6 +635,119 @@ public class AsynchronousSearchPersistenceServiceIT extends AsynchronousSearchSi
             ResourceNotFoundException.class,
             () -> executeDeleteAsynchronousSearch(client(), new DeleteAsynchronousSearchRequest(asResponse.getId())).actionGet()
         );
+    }
+
+    public void testConcurrentDeletesWithUser() throws InterruptedException, IOException {
+        AsynchronousSearchPersistenceService persistenceService = getInstanceFromNode(AsynchronousSearchPersistenceService.class);
+        User user = TestClientUtils.randomUser();
+        String id = createDocWithNewId(persistenceService, user);
+
+        int numThreads = 50;
+        List<Thread> threads = new ArrayList<>();
+        CountDownLatch latch = new CountDownLatch(numThreads);
+        AtomicInteger numSuccess = new AtomicInteger();
+        AtomicInteger numRnfOrConflict = new AtomicInteger();
+        AtomicInteger numFailure = new AtomicInteger();
+        for (int i = 0; i < numThreads; i++) {
+            threads.add(new Thread(() -> persistenceService.deleteResponse(id, user, new LatchedActionListener<>(ActionListener.wrap(r -> {
+                if (r) {
+                    numSuccess.getAndIncrement();
+                } else {
+                    numFailure.getAndIncrement();
+                }
+            }, e -> {
+                // a concurrent delete is seen either before the read (RNF) or between the read and the delete (conflict)
+                if (e instanceof ResourceNotFoundException || e instanceof VersionConflictEngineException) {
+                    numRnfOrConflict.getAndIncrement();
+                } else {
+                    numFailure.getAndIncrement();
+                }
+            }), latch))));
+        }
+        threads.forEach(Thread::start);
+        latch.await();
+        for (Thread t : threads) {
+            t.join();
+        }
+        assertEquals(0, numFailure.get());
+        assertEquals(1, numSuccess.get());
+        assertEquals(numThreads - 1, numRnfOrConflict.get());
+    }
+
+    public void testConcurrentUpdatesWithUser() throws InterruptedException, IOException {
+        AsynchronousSearchPersistenceService persistenceService = getInstanceFromNode(AsynchronousSearchPersistenceService.class);
+        User user = TestClientUtils.randomUser();
+        User otherUser = TestClientUtils.randomUser();
+        String id = createDocWithNewId(persistenceService, user);
+
+        int numThreads = 50;
+        List<Thread> threads = new ArrayList<>();
+        CountDownLatch latch = new CountDownLatch(numThreads);
+        AtomicInteger numSuccess = new AtomicInteger();
+        AtomicInteger numConflict = new AtomicInteger();
+        AtomicInteger numForbidden = new AtomicInteger();
+        AtomicInteger numFailure = new AtomicInteger();
+        for (int i = 0; i < numThreads; i++) {
+            final boolean owner = i % 5 != 0;
+            threads.add(new Thread(() -> {
+                long expirationTimeMillis = System.currentTimeMillis() + timeValueDays(10).millis();
+                persistenceService.updateExpirationTime(
+                    id,
+                    expirationTimeMillis,
+                    owner ? user : otherUser,
+                    new LatchedActionListener<>(ActionListener.wrap(r -> {
+                        if (owner && r.getExpirationTimeMillis() == expirationTimeMillis && user.equals(r.getUser())) {
+                            numSuccess.getAndIncrement();
+                        } else {
+                            numFailure.getAndIncrement();
+                        }
+                    }, e -> {
+                        if (owner && e instanceof VersionConflictEngineException) {
+                            numConflict.getAndIncrement();
+                        } else if (owner == false
+                            && e instanceof OpenSearchSecurityException
+                            && ((OpenSearchSecurityException) e).status() == RestStatus.FORBIDDEN) {
+                                numForbidden.getAndIncrement();
+                            } else {
+                                numFailure.getAndIncrement();
+                            }
+                    }), latch)
+                );
+            }));
+        }
+        threads.forEach(Thread::start);
+        latch.await();
+        for (Thread t : threads) {
+            t.join();
+        }
+        assertEquals(0, numFailure.get());
+        assertEquals(numThreads / 5, numForbidden.get());
+        assertEquals(numThreads - numThreads / 5, numSuccess.get() + numConflict.get());
+        assertTrue(numSuccess.get() > 0);
+    }
+
+    private String createDocWithNewId(AsynchronousSearchPersistenceService persistenceService, User user) throws InterruptedException,
+        IOException {
+        TransportService transportService = getInstanceFromNode(TransportService.class);
+        SearchResponse searchResponse = client().search(new SearchRequest(TEST_INDEX)).actionGet();
+        String id = AsynchronousSearchIdConverter.buildAsyncId(generateNewAsynchronousSearchId(transportService));
+        CountDownLatch createLatch = new CountDownLatch(1);
+        persistenceService.storeResponse(
+            id,
+            new AsynchronousSearchPersistenceModel(
+                System.currentTimeMillis(),
+                System.currentTimeMillis() + timeValueDays(10).millis(),
+                searchResponse,
+                null,
+                user
+            ),
+            new LatchedActionListener<>(ActionListener.wrap(r -> assertSuccessfulResponseCreation(id, r), e -> {
+                logger.debug("expect successful create, got", e);
+                fail("Expected successful create, got " + e.getMessage());
+            }), createLatch)
+        );
+        createLatch.await();
+        return id;
     }
 
     private void createDoc(AsynchronousSearchPersistenceService persistenceService, AsynchronousSearchResponse asResponse, User user)
