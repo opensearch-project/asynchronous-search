@@ -289,6 +289,8 @@ public class AsynchronousSearchPersistenceServiceTests extends OpenSearchTestCas
         assertEquals(ASYNC_SEARCH_RESPONSE_INDEX, get.index());
         assertEquals(ID, get.id());
         assertTrue(get.realtime());
+        // refresh too, in case the security plugin turns the GET into a non-realtime read
+        assertTrue(get.refresh());
         assertEquals(Preference.PRIMARY.type(), get.preference());
     }
 
@@ -354,14 +356,35 @@ public class AsynchronousSearchPersistenceServiceTests extends OpenSearchTestCas
         });
     }
 
-    public void testDeleteOfConcurrentlyChangedDocumentIsAVersionConflictAndNotRetried() throws Exception {
-        // the scripted update ran with retry_on_conflict 0, so a conflict reached the caller
+    public void testDeleteOfConcurrentlyChangedDocumentRereadsAndRechecks() throws Exception {
+        // changed between the read and the delete (e.g. a concurrent keep-alive): re-read, re-check, delete the new version
         withService((client, service) -> {
-            client.then(found(OWNER)).then(versionConflict());
+            client.then(found(OWNER))
+                .then(versionConflict())
+                .then(found(source(OWNER, true, OLD_EXPIRATION + 1), SEQ_NO + 5))
+                .then(deleted(true));
+            assertEquals(Boolean.TRUE, capture((ActionListener<Boolean> l) -> service.deleteResponse(ID, OWNER, l)).get());
+            List<DeleteRequest> deletes = client.requestsOf(DeleteRequest.class);
+            assertEquals(2, deletes.size());
+            assertEquals(SEQ_NO + 5, deletes.get(1).ifSeqNo());
+        });
+        // deleted concurrently: the re-check finds nothing
+        withService((client, service) -> {
+            client.then(found(OWNER)).then(versionConflict()).then(notFound());
+            assertTrue(
+                capture((ActionListener<Boolean> l) -> service.deleteResponse(ID, OWNER, l)).get() instanceof ResourceNotFoundException
+            );
+        });
+        // keeps conflicting: gives up after as many retries as keep-alive
+        withService((client, service) -> {
+            for (int i = 0; i < 6; i++) {
+                client.then(found(OWNER)).then(versionConflict());
+            }
             assertTrue(
                 capture((ActionListener<Boolean> l) -> service.deleteResponse(ID, OWNER, l)).get() instanceof VersionConflictEngineException
             );
-            assertEquals(1, client.requestsOf(GetRequest.class).size());
+            assertEquals(6, client.requestsOf(DeleteRequest.class).size());
+            assertTrue(client.answers.isEmpty());
         });
     }
 

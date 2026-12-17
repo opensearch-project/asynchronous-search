@@ -62,6 +62,8 @@ import static org.opensearch.common.unit.TimeValue.timeValueMillis;
  * updates expiration time i.e. keep-alive and deletes asynchronous search responses.
  */
 public class AsynchronousSearchPersistenceService {
+    // Same budget as keep-alive: a concurrent keep-alive or delete between the read and the delete is re-checked
+    private static final int DELETE_RETRIES_ON_CONFLICT = 5;
 
     public static final String EXPIRATION_TIME_MILLIS = "expiration_time_millis";
     public static final String START_TIME_MILLIS = "start_time_millis";
@@ -193,34 +195,47 @@ public class AsynchronousSearchPersistenceService {
                 }
             }, onFailure));
         } else {
-            // Read the document, check access in Java and delete only the version that was checked. This is what the
-            // update API did for the scripted delete it used to send (read on the primary, decide, delete with
-            // if_seq_no / if_primary_term, no retry on conflict), without needing a script engine.
-            client.get(primaryRealtimeGet(id), ActionListener.wrap(getResponse -> {
-                if (getResponse.isExists() == false) {
-                    listener.onFailure(new ResourceNotFoundException(id));
-                    return;
-                }
-                if (isUserValid(user, parseUser((Map<String, Object>) getResponse.getSource().get(USER))) == false) {
-                    listener.onFailure(
-                        new OpenSearchSecurityException(
-                            "User doesn't have necessary roles to access the asynchronous search with id " + id,
-                            RestStatus.FORBIDDEN
-                        )
-                    );
-                    return;
-                }
-                DeleteRequest deleteRequest = new DeleteRequest(ASYNC_SEARCH_RESPONSE_INDEX, id).setIfSeqNo(getResponse.getSeqNo())
-                    .setIfPrimaryTerm(getResponse.getPrimaryTerm());
-                client.delete(deleteRequest, ActionListener.wrap(deleteResponse -> {
-                    if (deleteResponse.getResult() == DocWriteResponse.Result.DELETED) {
-                        listener.onResponse(true);
-                    } else {
-                        listener.onFailure(new ResourceNotFoundException(id));
-                    }
-                }, onFailure));
-            }, onFailure));
+            deleteIfUserValid(id, user, DELETE_RETRIES_ON_CONFLICT, listener, onFailure);
         }
+    }
+
+    /**
+     * Reads the document, checks access in Java and deletes only the version that was checked, so no script engine is
+     * needed. A version conflict (the result was changed, for example by a concurrent keep-alive, between the read and the
+     * delete) re-reads and re-checks, up to {@code retriesLeft} times; if the result is gone by then the caller gets a 404.
+     */
+    @SuppressWarnings("unchecked")
+    private void deleteIfUserValid(String id, User user, int retriesLeft, ActionListener<Boolean> listener, Consumer<Exception> onFailure) {
+        client.get(primaryGet(id), ActionListener.wrap(getResponse -> {
+            if (getResponse.isExists() == false) {
+                listener.onFailure(new ResourceNotFoundException(id));
+                return;
+            }
+            if (isUserValid(user, parseUser((Map<String, Object>) getResponse.getSource().get(USER))) == false) {
+                listener.onFailure(
+                    new OpenSearchSecurityException(
+                        "User doesn't have necessary roles to access the asynchronous search with id " + id,
+                        RestStatus.FORBIDDEN
+                    )
+                );
+                return;
+            }
+            DeleteRequest deleteRequest = new DeleteRequest(ASYNC_SEARCH_RESPONSE_INDEX, id).setIfSeqNo(getResponse.getSeqNo())
+                .setIfPrimaryTerm(getResponse.getPrimaryTerm());
+            client.delete(deleteRequest, ActionListener.wrap(deleteResponse -> {
+                if (deleteResponse.getResult() == DocWriteResponse.Result.DELETED) {
+                    listener.onResponse(true);
+                } else {
+                    listener.onFailure(new ResourceNotFoundException(id));
+                }
+            }, e -> {
+                if (retriesLeft > 0 && ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException) {
+                    deleteIfUserValid(id, user, retriesLeft - 1, listener, onFailure);
+                } else {
+                    onFailure.accept(e);
+                }
+            }));
+        }, onFailure));
     }
 
     /**
@@ -273,7 +288,7 @@ public class AsynchronousSearchPersistenceService {
         int retriesLeft,
         ActionListener<AsynchronousSearchPersistenceModel> listener
     ) {
-        client.get(primaryRealtimeGet(id), ActionListener.wrap(getResponse -> {
+        client.get(primaryGet(id), ActionListener.wrap(getResponse -> {
             if (getResponse.isExists() == false) {
                 listener.onFailure(new ResourceNotFoundException(id));
                 return;
@@ -361,9 +376,13 @@ public class AsynchronousSearchPersistenceService {
         }
     }
 
-    /** A realtime GET on the primary, where the update API used to read the document it checked. */
-    private static GetRequest primaryRealtimeGet(String id) {
-        return new GetRequest(ASYNC_SEARCH_RESPONSE_INDEX, id).preference(Preference.PRIMARY.type());
+    /**
+     * A GET on the primary, where the update API used to read the document it checked. It's realtime, and also asks for
+     * a refresh: the security plugin can turn GETs on system indices into non-realtime reads, and the refresh makes a
+     * result stored a moment ago visible in that case too (a realtime GET ignores the refresh flag).
+     */
+    private static GetRequest primaryGet(String id) {
+        return new GetRequest(ASYNC_SEARCH_RESPONSE_INDEX, id).preference(Preference.PRIMARY.type()).realtime(true).refresh(true);
     }
 
     /**
