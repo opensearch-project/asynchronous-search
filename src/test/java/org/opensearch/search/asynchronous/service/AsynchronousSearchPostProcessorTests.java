@@ -197,6 +197,8 @@ public class AsynchronousSearchPostProcessorTests extends OpenSearchTestCase {
             );
             ClusterService mockClusterService = ClusterServiceUtils.createClusterService(testThreadPool, discoveryNode, clusterSettings);
             FakeClient fakeClient = new FakeClient(testThreadPool);
+            // Keeps the context in PERSISTING until the state is asserted.
+            fakeClient.holdIndexResponse = true;
             AsynchronousSearchActiveStore asActiveStore = new AsynchronousSearchActiveStore(mockClusterService);
             AsynchronousSearchPersistenceService persistenceService = new AsynchronousSearchPersistenceService(
                 fakeClient,
@@ -240,6 +242,8 @@ public class AsynchronousSearchPostProcessorTests extends OpenSearchTestCase {
             assertEquals(AsynchronousSearchState.PERSISTING, asResponse.getState());
             AsynchronousSearchAssertions.assertSearchResponses(mockSearchResponse, asResponse.getSearchResponse());
             assertFalse(activeContextCleanUpConsumerInvocation.get());
+            assertTrue(waitUntil(fakeClient::hasHeldIndexResponse));
+            fakeClient.releaseHeldIndexResponse();
             waitUntil(() -> fakeClient.persistenceCount == 1);
             assertEquals(1, fakeClient.persistenceCount);
         } finally {
