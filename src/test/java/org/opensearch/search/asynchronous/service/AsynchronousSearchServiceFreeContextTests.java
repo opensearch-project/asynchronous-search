@@ -27,7 +27,6 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.action.ActionType;
-import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.LatchedActionListener;
 import org.opensearch.action.admin.cluster.node.tasks.cancel.CancelTasksAction;
 import org.opensearch.action.delete.DeleteAction;
@@ -38,8 +37,13 @@ import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.action.support.replication.ClusterStateCreationUtils;
-import org.opensearch.action.update.UpdateAction;
-import org.opensearch.action.update.UpdateResponse;
+import org.opensearch.action.get.GetAction;
+import org.opensearch.action.get.GetResponse;
+import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
+import org.opensearch.index.get.GetResult;
+import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.service.ClusterService;
@@ -70,7 +74,10 @@ import org.junit.Assert;
 import org.junit.Before;
 
 import java.util.ArrayList;
+import java.io.IOException;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -890,24 +897,38 @@ public class AsynchronousSearchServiceFreeContextTests extends OpenSearchTestCas
             if (action instanceof IndexAction) {
                 persistenceCount++;
                 listener.onResponse(null);
-            } else if (action instanceof UpdateAction) { // even delete is being done by UpdateAction
-                deleteCount++;
-                ShardId shardId = new ShardId(
-                    new Index(AsynchronousSearchPersistenceService.ASYNC_SEARCH_RESPONSE_INDEX, UUID.randomUUID().toString()),
-                    1
-                );
-                UpdateResponse updateResponse = new UpdateResponse(
-                    shardId,
-                    "testId",
-                    1L,
-                    1L,
-                    1L,
-                    persisted
-                        ? (userMatches ? DocWriteResponse.Result.DELETED : DocWriteResponse.Result.NOOP)
-                        : DocWriteResponse.Result.NOT_FOUND
-                );
-                listener.onResponse((Response) updateResponse);
-
+            } else if (action instanceof GetAction) {
+                // the access-checked delete reads the document first; a stored user with a role no caller has stands
+                // for a user mismatch, a document without a user is accessible to anyone
+                Map<String, Object> source = new HashMap<>();
+                source.put(AsynchronousSearchPersistenceService.START_TIME_MILLIS, System.currentTimeMillis());
+                source.put(AsynchronousSearchPersistenceService.EXPIRATION_TIME_MILLIS, System.currentTimeMillis());
+                if (userMatches == false) {
+                    Map<String, Object> storedUser = new HashMap<>();
+                    storedUser.put(User.NAME_FIELD, "creator");
+                    storedUser.put(User.BACKEND_ROLES_FIELD, Collections.singletonList("role-no-caller-has"));
+                    source.put(AsynchronousSearchPersistenceService.USER, storedUser);
+                }
+                try {
+                    BytesReference bytes = BytesReference.bytes(MediaTypeRegistry.contentBuilder(XContentType.JSON).map(source));
+                    listener.onResponse(
+                        (Response) new GetResponse(
+                            new GetResult(
+                                AsynchronousSearchPersistenceService.ASYNC_SEARCH_RESPONSE_INDEX,
+                                "testId",
+                                persisted ? 1L : SequenceNumbers.UNASSIGNED_SEQ_NO,
+                                persisted ? 1L : 0L,
+                                persisted ? 1L : -1L,
+                                persisted,
+                                persisted ? bytes : null,
+                                emptyMap(),
+                                null
+                            )
+                        )
+                    );
+                } catch (IOException e) {
+                    listener.onFailure(e);
+                }
             } else if (action instanceof DeleteAction) {
                 deleteCount++;
                 ShardId shardId = new ShardId(

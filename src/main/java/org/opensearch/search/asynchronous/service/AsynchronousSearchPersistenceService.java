@@ -29,20 +29,21 @@ import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.index.IndexRequestBuilder;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.update.UpdateRequest;
+import org.opensearch.action.update.UpdateResponse;
 import org.opensearch.transport.client.Client;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.routing.Preference;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.core.common.io.stream.NotSerializableExceptionWrapper;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.index.engine.DocumentMissingException;
+import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.reindex.DeleteByQueryAction;
 import org.opensearch.index.reindex.DeleteByQueryRequest;
 import org.opensearch.core.rest.RestStatus;
-import org.opensearch.script.Script;
-import org.opensearch.script.ScriptType;
 import org.opensearch.search.fetch.subphase.FetchSourceContext;
 import org.opensearch.threadpool.ThreadPool;
 
@@ -61,6 +62,8 @@ import static org.opensearch.common.unit.TimeValue.timeValueMillis;
  * updates expiration time i.e. keep-alive and deletes asynchronous search responses.
  */
 public class AsynchronousSearchPersistenceService {
+    // Same budget as keep-alive: a concurrent keep-alive or delete between the read and the delete is re-checked
+    private static final int DELETE_RETRIES_ON_CONFLICT = 5;
 
     public static final String EXPIRATION_TIME_MILLIS = "expiration_time_millis";
     public static final String START_TIME_MILLIS = "start_time_millis";
@@ -78,6 +81,7 @@ public class AsynchronousSearchPersistenceService {
     public static final String BACKEND_ROLES = "backend_roles";
     public static final String SETTING_INDEX_CODEC = "index.codec";
     public static final String BEST_COMPRESSION_CODEC = "best_compression";
+    static final int UPDATE_RETRY_ON_CONFLICT = 5;
 
     // Every operation here targets the plugin's own system index, so this is expected to be a client that
     // runs as the plugin subject. Running as the caller would make persistence depend on whether the user
@@ -163,7 +167,7 @@ public class AsynchronousSearchPersistenceService {
      * @param user     current user
      * @param listener invoked once delete document request completes.
      */
-
+    @SuppressWarnings("unchecked")
     public void deleteResponse(String id, User user, ActionListener<Boolean> listener) {
         if (indexExists() == false) {
             logger.debug("Async search index [{}] doesn't exists", ASYNC_SEARCH_RESPONSE_INDEX);
@@ -191,38 +195,47 @@ public class AsynchronousSearchPersistenceService {
                 }
             }, onFailure));
         } else {
-            UpdateRequest updateRequest = new UpdateRequest(ASYNC_SEARCH_RESPONSE_INDEX, id);
-            String scriptCode = "if (ctx._source.user == null || ctx._source.user.backend_roles == null || "
-                + "( params.backend_roles!=null && params.backend_roles.containsAll(ctx._source.user.backend_roles))) "
-                + "{ ctx.op = 'delete' } else { ctx.op = 'none' }";
-            Map<String, Object> params = new HashMap<>();
-            params.put("backend_roles", user.getBackendRoles());
-            Script deleteConditionallyScript = new Script(ScriptType.INLINE, "painless", scriptCode, params);
-            updateRequest.script(deleteConditionallyScript);
-            client.update(updateRequest, ActionListener.wrap(deleteResponse -> {
-                switch (deleteResponse.getResult()) {
-                    case UPDATED:
-                        listener.onFailure(
-                            new IllegalStateException("Document updated when requesting delete for asynchronous search id " + id)
-                        );
-                        break;
-                    case NOOP:
-                        listener.onFailure(
-                            new OpenSearchSecurityException(
-                                "User doesn't have necessary roles to access the asynchronous search with id " + id,
-                                RestStatus.FORBIDDEN
-                            )
-                        );
-                        break;
-                    case NOT_FOUND:
-                        listener.onFailure(new ResourceNotFoundException(id));
-                        break;
-                    case DELETED:
-                        listener.onResponse(true);
-                        break;
-                }
-            }, onFailure));
+            deleteIfUserValid(id, user, DELETE_RETRIES_ON_CONFLICT, listener, onFailure);
         }
+    }
+
+    /**
+     * Reads the document, checks access in Java and deletes only the version that was checked, so no script engine is
+     * needed. A version conflict (the result was changed, for example by a concurrent keep-alive, between the read and the
+     * delete) re-reads and re-checks, up to {@code retriesLeft} times; if the result is gone by then the caller gets a 404.
+     */
+    @SuppressWarnings("unchecked")
+    private void deleteIfUserValid(String id, User user, int retriesLeft, ActionListener<Boolean> listener, Consumer<Exception> onFailure) {
+        client.get(primaryGet(id), ActionListener.wrap(getResponse -> {
+            if (getResponse.isExists() == false) {
+                listener.onFailure(new ResourceNotFoundException(id));
+                return;
+            }
+            if (isUserValid(user, parseUser((Map<String, Object>) getResponse.getSource().get(USER))) == false) {
+                listener.onFailure(
+                    new OpenSearchSecurityException(
+                        "User doesn't have necessary roles to access the asynchronous search with id " + id,
+                        RestStatus.FORBIDDEN
+                    )
+                );
+                return;
+            }
+            DeleteRequest deleteRequest = new DeleteRequest(ASYNC_SEARCH_RESPONSE_INDEX, id).setIfSeqNo(getResponse.getSeqNo())
+                .setIfPrimaryTerm(getResponse.getPrimaryTerm());
+            client.delete(deleteRequest, ActionListener.wrap(deleteResponse -> {
+                if (deleteResponse.getResult() == DocWriteResponse.Result.DELETED) {
+                    listener.onResponse(true);
+                } else {
+                    listener.onFailure(new ResourceNotFoundException(id));
+                }
+            }, e -> {
+                if (retriesLeft > 0 && ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException) {
+                    deleteIfUserValid(id, user, retriesLeft - 1, listener, onFailure);
+                } else {
+                    onFailure.accept(e);
+                }
+            }));
+        }, onFailure));
     }
 
     /**
@@ -233,7 +246,6 @@ public class AsynchronousSearchPersistenceService {
      * @param user                 current user
      * @param listener             listener invoked with the response on completion of update request
      */
-    @SuppressWarnings("unchecked")
     public void updateExpirationTime(
         String id,
         long expirationTimeMillis,
@@ -244,82 +256,133 @@ public class AsynchronousSearchPersistenceService {
             listener.onFailure(new ResourceNotFoundException(id));
             return;
         }
-        UpdateRequest updateRequest = new UpdateRequest(ASYNC_SEARCH_RESPONSE_INDEX, id);
-        updateRequest.retryOnConflict(5);
         if (user == null) {
+            UpdateRequest updateRequest = new UpdateRequest(ASYNC_SEARCH_RESPONSE_INDEX, id);
+            updateRequest.retryOnConflict(UPDATE_RETRY_ON_CONFLICT);
             Map<String, Object> source = new HashMap<>();
             source.put(EXPIRATION_TIME_MILLIS, expirationTimeMillis);
             updateRequest.doc(source, XContentType.JSON);
+            updateRequest.fetchSource(FetchSourceContext.FETCH_SOURCE);
+            client.update(
+                updateRequest,
+                ActionListener.wrap(
+                    updateResponse -> onExpirationTimeUpdated(id, expirationTimeMillis, updateResponse, listener),
+                    exception -> onExpirationTimeUpdateFailure(id, exception, listener)
+                )
+            );
         } else {
-            String scriptCode = "if (ctx._source.user == null || ctx._source.user.backend_roles == null || "
-                + "(params.backend_roles != null && params.backend_roles.containsAll(ctx._source.user.backend_roles))) "
-                + "{ ctx._source.expiration_time_millis = params.expiration_time_millis } else { ctx.op = 'none' }";
-            Map<String, Object> params = new HashMap<>();
-            params.put(BACKEND_ROLES, user.getBackendRoles());
-            params.put(EXPIRATION_TIME_MILLIS, expirationTimeMillis);
-            Script conditionalUpdateScript = new Script(ScriptType.INLINE, "painless", scriptCode, params);
-            updateRequest.script(conditionalUpdateScript);
+            updateExpirationTimeIfUserValid(id, expirationTimeMillis, user, UPDATE_RETRY_ON_CONFLICT, listener);
         }
-        updateRequest.fetchSource(FetchSourceContext.FETCH_SOURCE);
-        client.update(updateRequest, ActionListener.wrap(updateResponse -> {
-            switch (updateResponse.getResult()) {
-                case NOOP:
-                    if (user != null) {
-                        listener.onFailure(
-                            new OpenSearchSecurityException(
-                                "User doesn't have necessary roles to access the asynchronous search with id " + id,
-                                RestStatus.FORBIDDEN
-                            )
-                        );
-                    } else {
-                        Map<String, Object> updatedSource = updateResponse.getGetResult().getSource();
-                        listener.onResponse(
-                            new AsynchronousSearchPersistenceModel(
-                                (long) updatedSource.get(START_TIME_MILLIS),
-                                (long) updatedSource.get(EXPIRATION_TIME_MILLIS),
-                                (String) updatedSource.get(RESPONSE),
-                                (String) updatedSource.get(ERROR),
-                                parseUser((Map<String, Object>) updatedSource.get(USER))
-                            )
-                        );
-                    }
-                    break;
-                case UPDATED:
-                    Map<String, Object> updatedSource = updateResponse.getGetResult().getSource();
-                    listener.onResponse(
-                        new AsynchronousSearchPersistenceModel(
-                            (long) updatedSource.get(START_TIME_MILLIS),
-                            (long) updatedSource.get(EXPIRATION_TIME_MILLIS),
-                            (String) updatedSource.get(RESPONSE),
-                            (String) updatedSource.get(ERROR),
-                            parseUser((Map<String, Object>) updatedSource.get(USER))
-                        )
-                    );
-                    break;
-                case NOT_FOUND:
-                case DELETED:
-                    logger.debug(
-                        "Update Result [{}] for id [{}], expiration time requested, [{}]",
-                        updateResponse.getResult(),
-                        id,
-                        expirationTimeMillis
-                    );
-                    listener.onFailure(new ResourceNotFoundException(id));
-                    break;
-            }
-        }, exception -> {
-            final Throwable cause = ExceptionsHelper.unwrapCause(exception);
-            if (cause instanceof DocumentMissingException) {
-                listener.onFailure(new ResourceNotFoundException(id));
-            } else {
-                logger.error(
-                    () -> new ParameterizedMessage("Exception occurred updating expiration time for asynchronous search [{}]", id),
-                    exception
-                );
-                listener.onFailure(cause instanceof Exception ? (Exception) cause : new NotSerializableExceptionWrapper(cause));
-            }
-        }));
+    }
 
+    /**
+     * Reads the document, checks access in Java and writes the new expiration time only to the version that was checked.
+     * A version conflict re-reads and re-checks, up to {@code retriesLeft} times, which is what the update API's
+     * retry_on_conflict did for the scripted update this replaces.
+     */
+    @SuppressWarnings("unchecked")
+    private void updateExpirationTimeIfUserValid(
+        String id,
+        long expirationTimeMillis,
+        User user,
+        int retriesLeft,
+        ActionListener<AsynchronousSearchPersistenceModel> listener
+    ) {
+        client.get(primaryGet(id), ActionListener.wrap(getResponse -> {
+            if (getResponse.isExists() == false) {
+                listener.onFailure(new ResourceNotFoundException(id));
+                return;
+            }
+            if (isUserValid(user, parseUser((Map<String, Object>) getResponse.getSource().get(USER))) == false) {
+                listener.onFailure(
+                    new OpenSearchSecurityException(
+                        "User doesn't have necessary roles to access the asynchronous search with id " + id,
+                        RestStatus.FORBIDDEN
+                    )
+                );
+                return;
+            }
+            UpdateRequest updateRequest = new UpdateRequest(ASYNC_SEARCH_RESPONSE_INDEX, id);
+            updateRequest.setIfSeqNo(getResponse.getSeqNo());
+            updateRequest.setIfPrimaryTerm(getResponse.getPrimaryTerm());
+            Map<String, Object> source = new HashMap<>();
+            source.put(EXPIRATION_TIME_MILLIS, expirationTimeMillis);
+            updateRequest.doc(source, XContentType.JSON);
+            // the script always wrote the document, even when the expiration time was unchanged
+            updateRequest.detectNoop(false);
+            updateRequest.fetchSource(FetchSourceContext.FETCH_SOURCE);
+            client.update(
+                updateRequest,
+                ActionListener.wrap(updateResponse -> onExpirationTimeUpdated(id, expirationTimeMillis, updateResponse, listener), e -> {
+                    if (retriesLeft > 0 && ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException) {
+                        logger.debug("Version conflict updating expiration time for asynchronous search [{}], retrying", id);
+                        updateExpirationTimeIfUserValid(id, expirationTimeMillis, user, retriesLeft - 1, listener);
+                    } else {
+                        onExpirationTimeUpdateFailure(id, e, listener);
+                    }
+                })
+            );
+        }, exception -> onExpirationTimeUpdateFailure(id, exception, listener)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void onExpirationTimeUpdated(
+        String id,
+        long expirationTimeMillis,
+        UpdateResponse updateResponse,
+        ActionListener<AsynchronousSearchPersistenceModel> listener
+    ) throws IOException {
+        switch (updateResponse.getResult()) {
+            case NOOP:
+            case UPDATED:
+                Map<String, Object> updatedSource = updateResponse.getGetResult().getSource();
+                listener.onResponse(
+                    new AsynchronousSearchPersistenceModel(
+                        (long) updatedSource.get(START_TIME_MILLIS),
+                        (long) updatedSource.get(EXPIRATION_TIME_MILLIS),
+                        (String) updatedSource.get(RESPONSE),
+                        (String) updatedSource.get(ERROR),
+                        parseUser((Map<String, Object>) updatedSource.get(USER))
+                    )
+                );
+                break;
+            case NOT_FOUND:
+            case DELETED:
+                logger.debug(
+                    "Update Result [{}] for id [{}], expiration time requested, [{}]",
+                    updateResponse.getResult(),
+                    id,
+                    expirationTimeMillis
+                );
+                listener.onFailure(new ResourceNotFoundException(id));
+                break;
+        }
+    }
+
+    private void onExpirationTimeUpdateFailure(
+        String id,
+        Exception exception,
+        ActionListener<AsynchronousSearchPersistenceModel> listener
+    ) {
+        final Throwable cause = ExceptionsHelper.unwrapCause(exception);
+        if (cause instanceof DocumentMissingException) {
+            listener.onFailure(new ResourceNotFoundException(id));
+        } else {
+            logger.error(
+                () -> new ParameterizedMessage("Exception occurred updating expiration time for asynchronous search [{}]", id),
+                exception
+            );
+            listener.onFailure(cause instanceof Exception ? (Exception) cause : new NotSerializableExceptionWrapper(cause));
+        }
+    }
+
+    /**
+     * A GET on the primary, where the update API used to read the document it checked. It's realtime, and also asks for
+     * a refresh: the security plugin can turn GETs on system indices into non-realtime reads, and the refresh makes a
+     * result stored a moment ago visible in that case too (a realtime GET ignores the refresh flag).
+     */
+    private static GetRequest primaryGet(String id) {
+        return new GetRequest(ASYNC_SEARCH_RESPONSE_INDEX, id).preference(Preference.PRIMARY.type()).realtime(true).refresh(true);
     }
 
     /**
